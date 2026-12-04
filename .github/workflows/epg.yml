@@ -1,0 +1,67 @@
+name: Romania EPG Auto Update
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 0,12 * * *'
+
+permissions:
+  contents: write
+
+jobs:
+  update-epg:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Download EPG generator
+        run: |
+          git clone --depth 1 https://github.com/iptv-org/epg.git /tmp/epg
+          cd /tmp/epg
+          npm install
+
+      - name: Select Romanian channels
+        run: |
+          curl -fsSL https://iptv-org.github.io/iptv/countries/ro.m3u -o /tmp/ro.m3u
+          cd /tmp/epg
+          python3 - <<'PY'
+          import re
+          import pathlib
+          import xml.etree.ElementTree as ET
+          ids = set(re.findall(r'tvg-id="([^"]+)"', pathlib.Path('/tmp/ro.m3u').read_text()))
+          root = ET.Element('channels')
+          seen = set()
+          for file in sorted(pathlib.Path('sites').rglob('*.channels.xml')):
+              try:
+                  for ch in ET.parse(file).getroot().findall('channel'):
+                      cid = ch.get('xmltv_id')
+                      if cid in ids and cid not in seen:
+                          root.append(ch)
+                          seen.add(cid)
+              except ET.ParseError:
+                  continue
+          print('Matched channels:', len(seen))
+          assert seen, 'No matching channels'
+          ET.ElementTree(root).write('romania.channels.xml', encoding='utf-8', xml_declaration=True)
+          PY
+
+      - name: Generate XML
+        run: |
+          cd /tmp/epg
+          npm run grab --- --channels=romania.channels.xml --days=3 --maxConnections=2 --output=guide.xml
+          python3 -c "import xml.etree.ElementTree as E; assert E.parse('guide.xml').getroot().findall('programme')"
+          cp guide.xml "$GITHUB_WORKSPACE/ZusEPG_Romania_corectat.xml"
+
+      - name: Publish EPG
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add ZusEPG_Romania_corectat.xml
+          git diff --cached --quiet || git commit -m "Update Romania EPG"
+          git push
